@@ -5,14 +5,15 @@ failing. For what a scraper of each type looks like, see
 [councillor-scrapers.md](councillor-scrapers.md) and
 [minutes-scrapers.md](minutes-scrapers.md).
 
-Two types of scraper are supported: `councillors` and `minutes`. Both take the
-same options.
+Three types of scraper are supported: `councillors`, `minutes`, and `interests`.
+All take the same options.
 
 To run a single council:
 
 ```
 python manage.py councillors --council KIR
 python manage.py minutes --council KIR
+python manage.py interests --council KIR
 ```
 
 Where `KIR` is the council ID from the
@@ -55,7 +56,7 @@ Useful options while working on a scraper:
 | `-v` | Verbose. Logs every URL fetched. Running a **single** council it also re-raises the exception, so the failure reaches the exit code |
 | `--workers N` | How many councils to scrape at once (default 4). `1` streams one scraper's output as it runs |
 | `--report` | Print a table of what was scraped |
-| `--skip-documents` | Minutes only. Find and record documents without downloading them |
+| `--skip-documents` | Minutes and interests only. Find and record documents without downloading them |
 | `--list-missing` | Councils with no scraper of this type |
 | `--list-disabled` | Councils whose scraper is marked `disabled` |
 | `--list-failing` | Councils failing in the last production run, then those that failed the last time you ran them here |
@@ -65,13 +66,16 @@ Output lands in a `data` directory:
 ```
 data/KIR/Councillors/     json/ and raw/, one file per councillor
 data/KIR/Minutes/         json/ and raw/, one file per meeting
-data/KIR/documents/       PDFs and other files linked from meetings and
-                          decisions, one copy of each, named by content
+data/KIR/Interests/       json/ and raw/, one file per councillor's register
+data/KIR/documents/       PDFs and other files linked from meetings,
+                          decisions and registers of interests, one copy
+                          of each, named by content
 ```
 
 Minutes accumulate: each run adds to what's already stored rather than
 replacing it, because a meeting from last year is still a fact. Councillors
-replace, because someone who has left the council should disappear.
+and interests replace, because someone who has left the council should
+disappear, and the current register is the whole truth.
 
 The GitHub backend, which the daily AWS run uses, writes the same layout
 into one repository per council in the LGSF-Data organisation: `main` of
@@ -201,6 +205,10 @@ Install pre-commit hooks:
 python manage.py minutes --list-missing      # councils with no minutes scraper
 python manage.py minutes --list-disabled     # scrapers someone turned off
 python manage.py metadata validate --service minutes
+
+python manage.py interests --list-missing    # councils with no interests scraper
+python manage.py interests --list-disabled
+python manage.py metadata validate --service interests
 ```
 
 When you've picked a council, its existing `councillors` entry in
@@ -236,7 +244,8 @@ run the scrapers first: `manage.py <type> --all-councils --skip-documents`.
 
    Templates: `minutes_scraper_modgov`, `minutes_scraper_cmis`,
    `minutes_scraper_custom`, `councillor_scraper_modgov`,
-   `councillor_scraper_cmis`, `councillor_scraper_html`.
+   `councillor_scraper_cmis`, `councillor_scraper_html`,
+   `interests_scraper_modgov`.
 
 4. Add the service to the council's `metadata.json`:
 
