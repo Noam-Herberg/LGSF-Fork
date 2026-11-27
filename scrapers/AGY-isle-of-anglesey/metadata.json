@@ -24,6 +24,10 @@
         "decisions": {
             "base_url": "https://democracy.anglesey.gov.wales",
             "cms_type": "ModernGov"
+        },
+        "interests": {
+            "base_url": "https://democracy.anglesey.gov.wales",
+            "cms_type": "ModernGov"
         }
     }
 }

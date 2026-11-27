@@ -24,6 +24,10 @@
         "decisions": {
             "base_url": "https://meetings.cotswold.gov.uk",
             "cms_type": "ModernGov"
+        },
+        "interests": {
+            "base_url": "https://meetings.cotswold.gov.uk",
+            "cms_type": "ModernGov"
         }
     }
 }

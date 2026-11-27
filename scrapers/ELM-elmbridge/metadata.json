@@ -26,6 +26,10 @@
         "decisions": {
             "base_url": "https://mygov.elmbridge.gov.uk",
             "cms_type": "ModernGov"
+        },
+        "interests": {
+            "base_url": "https://mygov.elmbridge.gov.uk",
+            "cms_type": "ModernGov"
         }
     }
 }

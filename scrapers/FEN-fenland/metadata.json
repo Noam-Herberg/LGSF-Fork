@@ -24,6 +24,10 @@
         "decisions": {
             "base_url": "https://www.fenland.gov.uk/localgov",
             "cms_type": "ModernGov"
+        },
+        "interests": {
+            "base_url": "https://www.fenland.gov.uk/localgov",
+            "cms_type": "ModernGov"
         }
     }
 }

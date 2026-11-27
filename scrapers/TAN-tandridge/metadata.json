@@ -26,6 +26,10 @@
         "decisions": {
             "base_url": "https://tandridge.moderngov.co.uk",
             "cms_type": "ModernGov"
+        },
+        "interests": {
+            "base_url": "https://tandridge.moderngov.co.uk",
+            "cms_type": "ModernGov"
         }
     }
 }

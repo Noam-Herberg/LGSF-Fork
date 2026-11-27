@@ -24,6 +24,10 @@
         "decisions": {
             "base_url": "http://democracy.wigan.gov.uk",
             "cms_type": "ModernGov"
+        },
+        "interests": {
+            "base_url": "http://democracy.wigan.gov.uk",
+            "cms_type": "ModernGov"
         }
     }
 }

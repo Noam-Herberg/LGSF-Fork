@@ -24,6 +24,10 @@
         "decisions": {
             "base_url": "https://moderngov.cheshireeast.gov.uk/ecminutes",
             "cms_type": "ModernGov"
+        },
+        "interests": {
+            "base_url": "https://moderngov.cheshireeast.gov.uk/ecminutes",
+            "cms_type": "ModernGov"
         }
     }
 }

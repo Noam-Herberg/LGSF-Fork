@@ -24,6 +24,10 @@
         "decisions": {
             "base_url": "https://ww5.swindon.gov.uk/moderngov",
             "cms_type": "ModernGov"
+        },
+        "interests": {
+            "base_url": "https://ww5.swindon.gov.uk/moderngov",
+            "cms_type": "ModernGov"
         }
     }
 }
