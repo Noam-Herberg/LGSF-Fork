@@ -2,11 +2,13 @@
 
 How to run scrapers, find work, and diagnose one that is
 failing. For what a scraper of each type looks like, see
-[councillor-scrapers.md](councillor-scrapers.md) and
-[minutes-scrapers.md](minutes-scrapers.md).
+[councillor-scrapers.md](councillor-scrapers.md),
+[minutes-scrapers.md](minutes-scrapers.md),
+[decision-scrapers.md](decision-scrapers.md) and
+[interests-scrapers.md](interests-scrapers.md).
 
-Three types of scraper are supported: `councillors`, `minutes`, and `interests`.
-All take the same options.
+Four types of scraper are supported: `councillors`, `minutes`, `decisions`
+and `interests`. All take the same options.
 
 To run a single council:
 
