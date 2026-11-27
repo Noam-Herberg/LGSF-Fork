@@ -1,31 +1,90 @@
+import datetime
+import json
 import re
-from urllib.parse import urljoin
+from functools import cached_property
+from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
+from dateutil.parser import ParserError, parse
 
 from lgsf.aws_lambda.run_log import RunLog
 from lgsf.interests.exceptions import SkipInterestsException
 from lgsf.interests.models import RegisterOfInterestsBase
 from lgsf.scrapers import ScraperBase
+from lgsf.scrapers.documents import INDEX_FILE_NAME, DocumentSavingMixin
 from lgsf.storage.backends.base import StorageMode
 
+#: "published on Friday, 27th June, 2025, 5.05 pm." and the like: everything
+#: after "published on" up to the end of the sentence.
+PUBLISHED_RE = re.compile(r"published on\s+(.+?)\.(?:\s|$)", re.IGNORECASE)
 
-class BaseInterestsScraper(ScraperBase):
+#: The date within that: "27th June, 2025", "10 March 2026" or "03/04/2026".
+#: Taken out before parsing because the time after it ("5.05 pm") confuses
+#: dateutil.
+DATE_IN_WORDS_RE = re.compile(
+    r"(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+),?\s+(\d{4})", re.IGNORECASE
+)
+DATE_IN_FIGURES_RE = re.compile(r"\d{1,2}/\d{1,2}/\d{4}")
+
+
+def parse_published_date(text):
+    """
+    The date a ModernGov register says it was published, as an ISO date, or
+    None.
+
+    ModernGov writes it in the page's own words ("This register of interests
+    was published on Friday, 27th June, 2025, 5.05 pm."), and councils vary
+    the wording, so only the date is kept: the time is often missing and
+    adds nothing a reader needs.
+    """
+    match = PUBLISHED_RE.search(text or "")
+    if not match:
+        return None
+    published = match.group(1)
+    in_words = DATE_IN_WORDS_RE.search(published)
+    in_figures = DATE_IN_FIGURES_RE.search(published)
+    if in_words:
+        date_text = " ".join(in_words.groups())
+    elif in_figures:
+        date_text = in_figures.group(0)
+    else:
+        return None
+    try:
+        return parse(date_text, dayfirst=True).date().isoformat()
+    except (ParserError, ValueError, OverflowError):
+        return None
+
+
+class BaseInterestsScraper(DocumentSavingMixin, ScraperBase):
+    """
+    Each councillor's register of interests, as the council publishes it.
+
+    The register is a snapshot of what each councillor has declared now, so
+    a run replaces the last one (StorageMode.REPLACE): a councillor who has
+    left the council, or an interest that has been taken off a register,
+    disappears. Git history keeps what was there before.
+    """
+
     tags = []
     class_tags = []
     ext = "html"
     scraper_object_type = "Interests"
     service_name = "interests"
     storage_mode = StorageMode.REPLACE
-    save_documents = True
+
+    INDEX_VERSION = 1
+
+    #: As for councillors: a council with fewer registers than this hasn't
+    #: been scraped, it has been misread, and in REPLACE mode committing it
+    #: would read downstream as most of the council's registers being
+    #: withdrawn.
+    minimum_registers = 10
 
     def __init__(self, options, console):
         super().__init__(options, console)
         self.interests_registers = set()
+        self.registers_skipped = 0
         self.new_data = True
-        self.documents_downloaded = 0
-        self.documents_skipped = 0
-        self.documents_linked = 0
 
     @property
     def skip_documents(self):
@@ -42,23 +101,33 @@ class BaseInterestsScraper(ScraperBase):
     def report_items(self):
         return list(self.interests_registers)
 
-    def response_bytes(self, response):
+    @cached_property
+    def index(self):
         """
-        Return a response body as bytes, normalising across the supported
-        HTTP clients (requests/httpx expose .content, wreq a .bytes()).
-        """
-        for attr in ("content", "bytes"):
-            body = getattr(response, attr, None)
-            if body is None:
-                continue
-            if callable(body):
-                body = body()
-            return body
-        raise ValueError(f"Can't read bytes from {type(response)} response")
+        Which document URLs earlier runs have already stored, so that a run
+        doesn't download every register PDF again. See DocumentSavingMixin.
 
-    def get_bytes(self, url):
-        """Wraps self.get and always returns the response body as bytes."""
-        return self.response_bytes(self.get(url))
+        Written back on every run, because in REPLACE mode a file this run
+        doesn't write is removed when it commits.
+        """
+        empty = {"version": self.INDEX_VERSION, "documents": {}}
+        try:
+            stored = json.loads(
+                self.storage_session.open(self._file_name(INDEX_FILE_NAME))
+            )
+        except (FileNotFoundError, ValueError):
+            return empty
+        if stored.get("version") != self.INDEX_VERSION:
+            return empty
+        empty["documents"] = stored.get("documents") or {}
+        return empty
+
+    def save_index(self):
+        self.index["updated"] = datetime.datetime.now().isoformat()
+        self.storage_session.write(
+            self._file_name(INDEX_FILE_NAME),
+            json.dumps(self.index, indent=4, sort_keys=True),
+        )
 
     def add_interests_register(
         self,
@@ -79,76 +148,35 @@ class BaseInterestsScraper(ScraperBase):
             councillor_url=councillor_url,
             division=division,
         )
+        record.interests = []
+        record.documents = []
+        record.published_date = None
         self.interests_registers.add(record)
         return record
 
-    def document_extension(self, document):
-        """
-        Guess a file extension from the document URL.
-
-        ModernGov serves interests docs through handler URLs with no extension
-        (mgConvert2PDF.aspx), which are overwhelmingly PDFs, so that's the
-        fallback — matching the minutes scraper convention.
-        """
-        path = document.get("url", "").split("?")[0].lower()
-        for extension in (".pdf", ".docx", ".doc", ".xlsx", ".xls", ".rtf", ".txt"):
-            if path.endswith(extension):
-                return extension
-        return ".pdf"
-
-    def save_interest_documents(self, record: RegisterOfInterestsBase):
-        """
-        Store documents linked to this register of interests in document_storage.
-
-        Skips documents that are already in the store (keyed by councillor +
-        index). A failed download logs a warning but does not fail the whole
-        record — matching the minutes scraper behaviour.
-
-        When a document is skipped because it's already stored, its metadata
-        (storage_key, content_hash, etc.) is still recovered via describe() so
-        the JSON looks identical whether the file was fetched this run or a
-        previous one.
-        """
-        documents = getattr(record, "documents", []) or []
-        self.documents_linked += len(documents)
-
-        if self.skip_documents or not documents:
-            return
-
-        for index, document in enumerate(documents, start=1):
-            url = document.get("url")
-            if not url:
-                continue
-
-            key = f"{record.as_file_name()}-{index}{self.document_extension(document)}"
-
-            # Skip what we already have, but still backfill storage metadata
-            # so the JSON looks the same as a freshly downloaded document.
-            if self.document_storage.exists(key):
-                stored = self.document_storage.describe(key)
-                if stored:
-                    document.update(stored.as_dict())
-                self.documents_skipped += 1
-                continue
-
-            try:
-                content = self.get_bytes(url)
-                stored = self.document_storage.write(key, content)
-                document.update(stored.as_dict())
-                self.documents_downloaded += 1
-            except Exception as e:
-                self.console.log(
-                    f"[yellow]Failed to download document {url}: {e}[/yellow]"
-                )
-
     def process_interests_register(self, record: RegisterOfInterestsBase, raw: str):
-        self.save_interest_documents(record)
+        self.documents_linked += len(record.documents)
+        if not self.skip_documents:
+            self.save_record_documents(record)
         self.save_raw(f"{record.as_file_name()}.{self.ext}", raw)
         self.save_json(record)
+
+    def check_before_commit(self):
+        if len(self.interests_registers) < self.minimum_registers:
+            raise ValueError(
+                "Not many registers of interests found ({})".format(
+                    len(self.interests_registers)
+                )
+            )
 
     def report(self):
         self.console.log(
             f"Found {len(self.interests_registers)} registers of interests"
+            + (
+                f", skipped {self.registers_skipped} that couldn't be read"
+                if self.registers_skipped
+                else ""
+            )
         )
         if self.skip_documents:
             self.console.log(
@@ -158,15 +186,32 @@ class BaseInterestsScraper(ScraperBase):
         else:
             self.console.log(
                 f"Documents: {self.documents_downloaded} downloaded, "
-                f"{self.documents_skipped} already stored"
+                f"{self.documents_skipped} already stored, "
+                f"{self.documents_failed} failed, "
+                f"{self.documents_unavailable} unavailable"
             )
 
 
 class ModGovInterestsScraper(BaseInterestsScraper):
+    """
+    Registers of interests from ModernGov.
+
+    The councillors come from the same GetCouncillorsByWard web service the
+    councillors scraper uses. Each councillor's profile page
+    (mgUserInfo.aspx) links to their register, which is one of:
+
+    - an HTML page of tables (mgRofI.aspx, which usually redirects to
+      mgDeclarationSubmission.aspx), one table per category of interest,
+      parsed into ``interests``;
+    - a PDF or other document, often through mgConvert2PDF.aspx, recorded
+      in ``documents`` and downloaded to the document store, with
+      ``interests`` left empty.
+    """
+
     class_tags = ["modgov"]
 
     def format_councillors_api_url(self):
-        return f"{self.base_url}/mgWebService.asmx/GetCouncillorsByWard"
+        return f"{self.base_url.rstrip('/')}/mgWebService.asmx/GetCouncillorsByWard"
 
     def get_interests_registers(self):
         text = self.get_text(
@@ -177,8 +222,8 @@ class ModGovInterestsScraper(BaseInterestsScraper):
 
     def discover_rofi_link(self, user_url):
         """
-        Inspect councillor's profile page (mgUserInfo.aspx) to discover the
-        Register of Interests link (which may be an HTML page or a PDF).
+        Find the Register of Interests link on a councillor's profile page
+        (mgUserInfo.aspx). It may point at an HTML page or a document.
         """
         try:
             user_html = self.get_text(user_url, extra_headers=self.extra_headers)
@@ -187,9 +232,10 @@ class ModGovInterestsScraper(BaseInterestsScraper):
 
         soup = BeautifulSoup(user_html, "html.parser")
         for a in soup.find_all("a", href=True):
-            text = a.get_text(strip=True).lower()
+            text = a.get_text(" ", strip=True).lower()
             href = a["href"].lower()
-            # Ignore meeting-specific declarations
+            # Declarations made at meetings are a different thing, and the
+            # minutes scraper already collects them.
             if (
                 "declarations at meetings" in text
                 or "mglistdeclarationsofinterest" in href
@@ -206,116 +252,140 @@ class ModGovInterestsScraper(BaseInterestsScraper):
                 return a
         return None
 
+    def on_base_url_origin(self, url):
+        """
+        ``url`` moved to the scheme and port of ``base_url``, if it is on the
+        same host; otherwise ``url`` as it is.
+        """
+        base, link = urlsplit(self.base_url), urlsplit(url)
+        if link.hostname and link.hostname == base.hostname:
+            return link._replace(scheme=base.scheme, netloc=base.netloc).geturl()
+        return url
+
+    def get_register_page(self, url):
+        """
+        The text of a register page.
+
+        mgRofI.aspx redirects to mgDeclarationSubmission.aspx, and some
+        installs behind a proxy put the internal address in that redirect:
+        Kent's points at http://democracy.kent.gov.uk:9071/, which answers
+        400 because the port only speaks HTTPS. The same path on the
+        council's public address works, so when a redirect has landed on
+        the council's own host at a different scheme or port and failed,
+        try it there.
+        """
+        response = self.get(
+            url, extra_headers=self.extra_headers, raise_for_status=False
+        )
+        status = self.response_status(response)
+        if status >= 400:
+            landed = str(getattr(response, "url", "") or "")
+            moved = self.on_base_url_origin(landed) if landed else landed
+            if not moved or moved == landed:
+                raise ValueError(f"HTTP {status} from {landed or url}")
+            response = self.get(moved, extra_headers=self.extra_headers)
+        text = response.text
+        return text() if callable(text) else text
+
+    @staticmethod
+    def is_document_link(href):
+        href = href.lower()
+        return (
+            href.split("?")[0].endswith((".pdf", ".docx", ".doc"))
+            or "mgconvert2pdf" in href
+        )
+
+    def parse_interest_tables(self, soup):
+        """
+        One entry per category table, each row a dict keyed by the column
+        headers, e.g. {"You": "Retired", "Spouse/partner": "None"}.
+        """
+        categories = []
+        for table in soup.select("table.mgInterestsTable"):
+            caption_elem = table.find("caption")
+            caption = (
+                caption_elem.get_text(" ", strip=True)
+                if caption_elem
+                else table.get("summary", "Interest Category")
+            )
+            caption = re.sub(r"\s+", " ", caption)
+            headers = [th.get_text(" ", strip=True) for th in table.find_all("th")]
+            rows = []
+            for tr in table.find_all("tr"):
+                cells = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+                if not cells:
+                    continue
+                if len(headers) == len(cells):
+                    rows.append(dict(zip(headers, cells)))
+                else:
+                    # Header count doesn't match cells; keep the cells
+                    # rather than guess which column is which.
+                    rows.append(cells)
+            categories.append({"category": caption, "rows": rows})
+        return categories
+
     def get_single_interests_register(self, ward, councillor_xml):
         councillor_id = councillor_xml.find("councillorid").text
         councillor_name = councillor_xml.find("fullusername").text
         division = getattr(ward.find("wardtitle"), "text", None)
-        councillor_url = f"{self.base_url}/mgUserInfo.aspx?UID={councillor_id}"
+        base = self.base_url.rstrip("/") + "/"
+        councillor_url = urljoin(base, f"mgUserInfo.aspx?UID={councillor_id}")
 
-        # 1. Discover link from councillor's profile
         rofi_link = self.discover_rofi_link(councillor_url)
 
-        if rofi_link:
-            href = rofi_link["href"]
-            link_text = rofi_link.get_text(strip=True)
-            rofi_url = urljoin(self.base_url, href)
+        if rofi_link is not None and self.is_document_link(rofi_link["href"]):
+            rofi_url = urljoin(base, rofi_link["href"])
+            link_text = rofi_link.get_text(" ", strip=True)
+            record = self.add_interests_register(
+                url=rofi_url,
+                identifier=councillor_id,
+                councillor_name=councillor_name,
+                councillor_id=councillor_id,
+                councillor_url=councillor_url,
+                division=division,
+            )
+            record.documents = [
+                {"title": link_text or "Register of interests", "url": rofi_url}
+            ]
+            raw = (
+                f"<!-- Register of interests is a document -->\n"
+                f"URL: {rofi_url}\nTitle: {link_text}\n"
+            )
+            return record, raw
 
-            # Check if this is a PDF or dynamic PDF conversion (like Aberdeenshire)
-            if (
-                href.lower().endswith((".pdf", ".docx", ".doc"))
-                or "mgconvert2pdf" in href.lower()
-            ):
-                record = self.add_interests_register(
-                    url=rofi_url,
-                    identifier=councillor_id,
-                    councillor_name=councillor_name,
-                    councillor_id=councillor_id,
-                    councillor_url=councillor_url,
-                    division=division,
-                )
-                record.interests = []
-                record.published_date = None
-                record.documents = [
-                    {
-                        "title": link_text or "Register of interests PDF",
-                        "url": rofi_url,
-                    }
-                ]
-                raw_data = (
-                    f"<!-- PDF Register of Interests -->\nURL: {rofi_url}\n"
-                    f"Title: {link_text}\n"
-                )
-                return record, raw_data
-
-            # Otherwise, fetch and parse HTML
-            try:
-                raw_html = self.get_text(rofi_url, extra_headers=self.extra_headers)
-            except Exception:
-                raise SkipInterestsException()
+        if rofi_link is not None:
+            rofi_url = urljoin(base, rofi_link["href"])
         else:
-            # Fallback: Try direct mgRofI.aspx endpoint
-            rofi_url = f"{self.base_url}/mgRofI.aspx?UID={councillor_id}"
-            try:
-                raw_html = self.get_text(rofi_url, extra_headers=self.extra_headers)
-            except Exception:
-                raise SkipInterestsException()
+            # No link on the profile page: try ModernGov's usual address.
+            rofi_url = urljoin(base, f"mgRofI.aspx?UID={councillor_id}")
+
+        try:
+            raw_html = self.get_register_page(rofi_url)
+        except Exception as e:
+            self.console.log(
+                f"[yellow]Couldn't fetch the register for {councillor_name} "
+                f"({rofi_url}): {e}[/yellow]"
+            )
+            raise SkipInterestsException()
 
         soup = BeautifulSoup(raw_html, "html.parser")
-        tables = soup.select("table.mgInterestsTable")
+        categories = self.parse_interest_tables(soup)
 
-        categories = []
-        for table in tables:
-            caption_elem = table.find("caption")
-            caption = (
-                caption_elem.get_text(strip=True)
-                if caption_elem
-                else table.get("summary", "Interest Category")
-            )
-            headers = [th.get_text(strip=True) for th in table.find_all("th")]
-            rows = []
-            for tr in table.find_all("tr"):
-                cells = [td.get_text(strip=True) for td in tr.find_all("td")]
-                if not cells:
-                    continue
-                if len(headers) == len(cells):
-                    # Map each cell to its column header so the relationship
-                    # is explicit: {"You": "Retired", "Spouse/partner": "N/A"}
-                    rows.append(dict(zip(headers, cells)))
-                else:
-                    # Header count doesn't match cells (shouldn't happen in
-                    # practice, but degrade gracefully).
-                    rows.append(cells)
-
-            categories.append(
-                {
-                    "category": caption,
-                    "rows": rows,
-                }
-            )
-
-        # Published date parsing
-        published_date = None
-        text_content = soup.get_text()
-        date_match = re.search(
-            r"published on\s+([A-Za-z]+,\s+\d+\s+[A-Za-z]+\s+\d{4}[^\n\r<]*?)(?:\.\s*(?:More|Printer|<|$|\n)|\.\s*$|\n)",
-            text_content,
-            re.IGNORECASE,
-        )
-        if date_match:
-            published_date = date_match.group(1).strip().rstrip(".")
-
-        # Document links
         documents = []
         for a in soup.find_all("a", href=True):
-            doc_href = a["href"]
-            if re.search(r"\.(pdf|docx?)$", doc_href, re.IGNORECASE):
-                doc_url = urljoin(self.base_url, doc_href)
+            if self.is_document_link(a["href"]):
                 documents.append(
                     {
-                        "title": a.get_text(strip=True) or "Declaration Document",
-                        "url": doc_url,
+                        "title": a.get_text(" ", strip=True) or "Declaration Document",
+                        "url": urljoin(rofi_url, a["href"]),
                     }
                 )
+
+        if not categories and not documents:
+            # Not a register: a councillor with nothing published, or an
+            # error page served with a 200. Storing it would record an
+            # empty register as though the councillor had declared nothing.
+            raise SkipInterestsException()
 
         record = self.add_interests_register(
             url=rofi_url,
@@ -326,22 +396,32 @@ class ModGovInterestsScraper(BaseInterestsScraper):
             division=division,
         )
         record.interests = categories
-        record.published_date = published_date
+        record.published_date = parse_published_date(soup.get_text(" "))
         record.documents = documents
-
         return record, raw_html
 
+    def exclude_councillor_hook(self, ward, councillor_xml):
+        """
+        Return True to leave a councillor out. For a ModernGov install
+        shared with another council, where the web service lists both
+        councils' members.
+        """
+        return False
+
     def run(self, run_log: RunLog):
-        wards = self.get_interests_registers()
-        for ward in wards:
+        for ward in self.get_interests_registers():
             for councillor_xml in ward.find_all("councillor"):
+                if self.exclude_councillor_hook(ward, councillor_xml):
+                    continue
                 try:
-                    record, raw_html = self.get_single_interests_register(
+                    record, raw = self.get_single_interests_register(
                         ward, councillor_xml
                     )
-                    self.process_interests_register(record, raw_html)
                 except SkipInterestsException:
+                    self.registers_skipped += 1
                     continue
+                self.process_interests_register(record, raw)
 
+        self.save_index()
         self.finalize_storage(run_log)
         self.report()

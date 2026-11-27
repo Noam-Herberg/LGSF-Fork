@@ -286,7 +286,7 @@ def test_the_other_types_indexes_are_read_once_per_run(data_dir, monkeypatch):
     scraper.save_record_documents(Thing(SHARED_URL))
     scraper.save_record_documents(Thing(SHARED_URL, "https://ex.gov.uk/other.pdf"))
 
-    assert sorted(reads) == ["Councillors", "Decisions"]
+    assert sorted(reads) == ["Councillors", "Decisions", "Interests"]
 
 
 def test_a_scraper_without_a_storage_backend_just_downloads():

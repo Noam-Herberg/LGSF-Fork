@@ -22,6 +22,7 @@ SCRAPER_TYPES: dict[str, dict] = {
     "councillors": {"daily": True},
     "minutes": {"daily": True},
     "decisions": {"daily": False},
+    "interests": {"daily": False},
 }
 
 
